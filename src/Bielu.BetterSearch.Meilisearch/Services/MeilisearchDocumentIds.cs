@@ -41,9 +41,12 @@ internal static class MeilisearchDocumentIds
 
         if (SiblingRoutes.Contains(id))
         {
-            // The id holds only the characters CanBeStored allows, so it needs no escaping inside the quotes.
+            // The id holds only the characters CanBeStored allows, so it needs no escaping inside the quotes. The filter
+            // ignores case, so it can also match the id's other cases, each a different document: the limit takes all of
+            // them (at most 2^11, for delete-batch), so the exact id is never cut off.
             var found = await index.GetDocumentsAsync<MeilisearchDocument>(
-                new DocumentsQuery { Filter = $"id = \"{id}\"", Fields = fields, Limit = 1 }, cancellationToken).ConfigureAwait(false);
+                new DocumentsQuery { Filter = $"id = \"{id}\"", Fields = fields, Limit = 1 << id.Count(char.IsAsciiLetter) },
+                cancellationToken).ConfigureAwait(false);
             return found.Results.FirstOrDefault(document => document.Id == id);
         }
 

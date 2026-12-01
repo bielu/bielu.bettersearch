@@ -519,26 +519,72 @@ public abstract class DocumentOperationsTestBase(
             }
 
             indexed.IsSuccess.ShouldBeTrue(string.Join("; ", indexed.Errors.Select(error => error.Message)));
-            await ShouldBeUnchangedAsync(index, 2, 0);
-            if (StoresFields)
-            {
-                var get = await searchService.GetDocumentAsync(index, id, Token);
-                get.IsSuccess.ShouldBeTrue(string.Join("; ", get.Errors.Select(error => error.Message)));
-                var document = get.Value.ShouldNotBeNull();
-                document.Id.ShouldBe(id);
-                document.Fields["Rank"].ShouldBe([7L]);
+            await ShouldHoldAsync(index, ["a", id], []);
+            await UpdateAndRemoveOnlyAsync(index, id, ["a"]);
+        }
+        finally
+        {
+            await DeleteIndexAsync(index);
+        }
+    }
 
-                var update = await indexingService.UpdateDocumentAsync(index, id,
-                    new Dictionary<string, IList<object>> { { "Category", ["blog"] } }, Token);
-                update.IsSuccess.ShouldBeTrue(string.Join("; ", update.Errors.Select(error => error.Message)));
-                update.Value.ShouldBeTrue();
-                await ShouldBeUnchangedAsync(index, 1, 1);
-            }
+    /// <summary>
+    /// Fails unless <paramref name="index"/> still exists and the news and blog categories hold exactly the documents
+    /// <paramref name="news"/> and <paramref name="blog"/>, so a write that reached another document shows by its id.
+    /// </summary>
+    private async Task ShouldHoldAsync(string index, string[] news, string[] blog)
+    {
+        await ShouldBeUnchangedAsync(index, news.Length, blog.Length);
+        (await searchService.SearchIdsAsync(CategoryQuery(index, "news"), Token)).ShouldBe(news, ignoreOrder: true);
+        (await searchService.SearchIdsAsync(CategoryQuery(index, "blog"), Token)).ShouldBe(blog, ignoreOrder: true);
+    }
 
-            var remove = await indexingService.RemoveDocumentAsync(new DeleteDocumentRequest { Id = id, Index = index }, Token);
+    /// <summary>
+    /// Gets <paramref name="id"/>, indexed in news with rank 7, moves it to blog and removes it, checking after each
+    /// step that it reached that document and that <paramref name="others"/>, all in news, stayed where they were.
+    /// </summary>
+    private async Task UpdateAndRemoveOnlyAsync(string index, string id, string[] others)
+    {
+        if (StoresFields)
+        {
+            var get = await searchService.GetDocumentAsync(index, id, Token);
+            get.IsSuccess.ShouldBeTrue(string.Join("; ", get.Errors.Select(error => error.Message)));
+            var document = get.Value.ShouldNotBeNull();
+            document.Id.ShouldBe(id);
+            document.Fields["Rank"].ShouldBe([7L]);
 
-            remove.IsSuccess.ShouldBeTrue(string.Join("; ", remove.Errors.Select(error => error.Message)));
-            await ShouldBeUnchangedAsync(index, 1, 0);
+            var update = await indexingService.UpdateDocumentAsync(index, id,
+                new Dictionary<string, IList<object>> { { "Category", ["blog"] } }, Token);
+            update.IsSuccess.ShouldBeTrue(string.Join("; ", update.Errors.Select(error => error.Message)));
+            update.Value.ShouldBeTrue();
+            await ShouldHoldAsync(index, others, [id]);
+        }
+
+        var remove = await indexingService.RemoveDocumentAsync(new DeleteDocumentRequest { Id = id, Index = index }, Token);
+
+        remove.IsSuccess.ShouldBeTrue(string.Join("; ", remove.Errors.Select(error => error.Message)));
+        await ShouldHoldAsync(index, others, []);
+    }
+
+    /// <summary>
+    /// Ids that differ only in case are different documents. Meilisearch filters ignore case, so a lookup by filter
+    /// must not stop at a document stored under another case of the same id.
+    /// </summary>
+    [Theory]
+    [InlineData("fetch")]
+    [InlineData("delete-batch")]
+    [InlineData("item")]
+    public async Task DocumentOperations_IdsDifferingOnlyInCase_AddressOnlyTheExactId(string id)
+    {
+        var index = $"case-{Guid.NewGuid():N}";
+        string[] others = [id.ToUpperInvariant(), char.ToUpperInvariant(id[0]) + id[1..]];
+        try
+        {
+            await IndexAsync(index, Item(index, others[0], "news", 3), Item(index, others[1], "news", 5));
+            await IndexAsync(index, Item(index, id, "news", 7));
+            await ShouldHoldAsync(index, [.. others, id], []);
+
+            await UpdateAndRemoveOnlyAsync(index, id, others);
         }
         finally
         {

@@ -228,8 +228,8 @@ timeout says the task may still index any or all of them.
   Meilisearch's code. An id with a character Meilisearch does not allow in a document id (anything but
   `a-z A-Z 0-9 - _`, so `.` and `..` too) is success with `null` without a request, as no document can have it.
   The ids `fetch`, `delete`, `delete-batch` and `edit` name Meilisearch routes beside the document's, so they are
-  read through a document fetch filtered on the id, and a returned document is used only when its id is the one
-  asked for.
+  read through a document fetch filtered on the id. The filter ignores case, so the fetch takes every document
+  whose id differs only in case (`FETCH`, `Fetch`), and only the one whose id is exactly the one asked for is used.
 - **`CountAsync(query)`** fetches documents with the filter a search would send, post filter included, and
   reads the total, so the count is exact and not capped at the index's `maxTotalHits`. A missing index is a
   failed `Result` with Meilisearch's code.
