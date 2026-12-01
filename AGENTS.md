@@ -71,6 +71,7 @@ dotnet format --verify-no-changes src/Bielu.BetterSearch.slnx
 - Assert on returned values, not only on `IsSuccess`: `Result<bool>` can succeed with `false`.
 - Provider tests that need a real engine start it through the Aspire AppHost (`ElasticsearchResource`), once per test run, so they need Docker. Don't add Testcontainers.
 - Name tests `Method_Scenario_ExpectedResult`.
+- xUnit runs public test classes only and says nothing about an internal one. A test class, including one that inherits a `BaseTests` base, must be `public` and not `abstract`, even when the provider type it tests is internal: the internal-by-default rule doesn't apply to test classes. When the base's type argument is internal, inherit over `object` with a private adapter, as `PostgreSqlQueryTranslationTests` does. After adding a test class, check that its tests appear in `dotnet test --project <test project> --list-tests`.
 - Add or update tests for any behavior change, covering the happy path and the error paths.
 
 ## Common review findings
