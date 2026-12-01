@@ -135,6 +135,11 @@ internal sealed class ElasticSearchSearchProviderAsync(
 
         return await clientFactoryAsync.TryWithClientAsync<SearchDocument?>(index, async client =>
         {
+            if (DocumentIds.IsDotSegment(id))
+            {
+                return await MultiGetAsync(client, index, id, cancellationToken).ConfigureAwait(false);
+            }
+
             var response = await client.GetAsync<SearchDocument>(new GetRequest(settingsManager.GetIndexName(index), id), cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             // A 404 is an answer only when Elasticsearch gave it: index_not_found_exception, or a get response that
@@ -156,6 +161,29 @@ internal sealed class ElasticSearchSearchProviderAsync(
                 ? StoredFields.ToDocument(response.Id, response.Source?.Type, index, response.Source?.Fields)
                 : null);
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The get of a <c>.</c> or <c>..</c> id, with <c>_mget</c>: <c>GET index/_doc/..</c> would be resolved to
+    /// <c>GET index/</c>, so the id goes in the body. A document is returned only when its id is the one asked for.
+    /// </summary>
+    private async Task<Result<SearchDocument?>> MultiGetAsync(ElasticsearchClient client, string index, string id,
+        CancellationToken cancellationToken)
+    {
+        var response = await client.MultiGetAsync<SearchDocument>(new MultiGetRequest(settingsManager.GetIndexName(index)) { Ids = new Ids([id]) }, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!response.IsValidResponse || response.Docs is not { Count: 1 })
+        {
+            return Result.Fail<SearchDocument?>(ElasticSearchFailures.Describe($"get of document {id}", response));
+        }
+
+        return response.Docs.First().Match(
+            found => Result.Ok<SearchDocument?>(found.Found && found.Id == id
+                ? StoredFields.ToDocument(found.Id, found.Source?.Type, index, found.Source?.Fields)
+                : null),
+            failed => failed.Error.Type == "index_not_found_exception"
+                ? Result.Ok<SearchDocument?>(null)
+                : Result.Fail<SearchDocument?>($"Elasticsearch get of document {id} failed: {failed.Error.Reason}"));
     }
 
     /// <summary>

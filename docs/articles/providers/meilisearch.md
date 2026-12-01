@@ -210,6 +210,10 @@ timeout says the task may still index any or all of them.
 `DeleteDocumentRequest.Index` names the index to remove the document from.
 
 - **A document that is not there**: `RemoveDocumentAsync` succeeds, as the document is already gone.
+- **The id**: `RemoveDocumentAsync` sends the id in the body of a batch deletion, never in the request path, so
+  an id such as `..` or `fetch` removes only the document stored under it. An id with a character Meilisearch
+  does not allow in a document id (anything but `a-z A-Z 0-9 - _`) can't be stored, so it removes nothing and
+  succeeds, as a missing document does.
 - **An index that does not exist**: `RemoveDocumentAsync` returns a failed `Result` with Meilisearch's error.
 - **Several documents**: `RemoveDocumentsAsync(index, ids)` sends one deletion task and returns how many
   documents it removed. Meilisearch applies the task or fails it as a whole, so a failure names every id. A
@@ -221,13 +225,18 @@ timeout says the task may still index any or all of them.
 
 - **`GetDocumentAsync(index, id)`** returns the document's fields as hits return them. Meilisearch's
   `document_not_found` and `index_not_found` are success with `null`; any other error is a failed `Result` with
-  Meilisearch's code.
+  Meilisearch's code. An id with a character Meilisearch does not allow in a document id (anything but
+  `a-z A-Z 0-9 - _`, so `.` and `..` too) is success with `null` without a request, as no document can have it.
+  The ids `fetch`, `delete`, `delete-batch` and `edit` name Meilisearch routes beside the document's, so they are
+  read through a document fetch filtered on the id, and a returned document is used only when its id is the one
+  asked for.
 - **`CountAsync(query)`** fetches documents with the filter a search would send, post filter included, and
   reads the total, so the count is exact and not capped at the index's `maxTotalHits`. A missing index is a
   failed `Result` with Meilisearch's code.
 - **`UpdateDocumentAsync(index, id, fields)`** reads the stored document, replaces each named field and the
   filter copies made from it (`tokens`, `phrases`, `dates` and `_geo`), and stores the document again whole,
-  waiting for the task. It returns `false` for a missing document or index and creates neither. Meilisearch has
+  waiting for the task. It returns `false` for a missing document or index and creates neither, and reads the
+  document as `GetDocumentAsync` does, so an id no document can have, such as `..`, is `false` too. Meilisearch has
   no conditional partial update, so this is a read and then a write: an update another caller makes in between
   is lost, and a document removed in between is stored again with the merged fields.
 

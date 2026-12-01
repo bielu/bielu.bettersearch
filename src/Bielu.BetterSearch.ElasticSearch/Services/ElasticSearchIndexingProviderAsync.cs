@@ -20,13 +20,21 @@ internal sealed partial class ElasticSearchIndexingProviderAsync(
     ILogger<ElasticSearchIndexingProviderAsync> logger,
     IElasticSearchClientSettingsManager settingsManager) : IIndexingProviderAsync, IIndexLifecycleProviderAsync
 {
-    public Task<Result> IndexDocumentAsync(SearchDocument document, CancellationToken cancellationToken = default) =>
-        clientFactory.TryWithClientAsync(document.Index, async client =>
+    public async Task<Result> IndexDocumentAsync(SearchDocument document, CancellationToken cancellationToken = default)
+    {
+        // PUT index/_doc/.. would be resolved to PUT index/, so such an id goes in the body of a bulk request.
+        if (DocumentIds.IsDotSegment(document.Id))
+        {
+            return (await IndexMultipleDocumentsAsync([document], cancellationToken).ConfigureAwait(false)).ToResult();
+        }
+
+        return await clientFactory.TryWithClientAsync(document.Index, async client =>
         {
             var request = new IndexRequest<SearchDocument>(StoredFields.WithDatesAsText(document), Name(document.Index), document.Id) { Refresh = WaitFor(document.Index) };
             var indexResult = await client.IndexAsync(request, cancellationToken).ConfigureAwait(false);
             return indexResult.IsSuccess() ? Result.Ok() : Result.Fail(new Error(indexResult.DebugInformation));
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
+    }
 
     public async Task<Result<int>> IndexMultipleDocumentsAsync(IEnumerable<SearchDocument> documents,
         CancellationToken cancellationToken = default)
@@ -64,8 +72,16 @@ internal sealed partial class ElasticSearchIndexingProviderAsync(
         return merged.IsSuccess ? Result.Ok(merged.Value.Sum()) : Result.Fail<int>(merged.Errors);
     }
 
-    public Task<Result> RemoveDocumentAsync(string id, string index, CancellationToken cancellationToken = default) =>
-        clientFactory.TryWithClientAsync(index, async client =>
+    public async Task<Result> RemoveDocumentAsync(string id, string index, CancellationToken cancellationToken = default)
+    {
+        // DELETE index/_doc/.. would be resolved to DELETE index/, which deletes the index, so such an id goes in the
+        // body of a bulk delete. A missing document removes nothing and succeeds there too.
+        if (DocumentIds.IsDotSegment(id))
+        {
+            return (await RemoveDocumentsAsync(index, [id], cancellationToken).ConfigureAwait(false)).ToResult();
+        }
+
+        return await clientFactory.TryWithClientAsync(index, async client =>
         {
             var indexResult = await client.DeleteAsync(new DeleteRequest(Name(index), id) { Refresh = WaitFor(index) }, cancellationToken).ConfigureAwait(false);
             // Deletes are idempotent: a document that is not there is already gone. A missing index is still a failure,
@@ -73,7 +89,8 @@ internal sealed partial class ElasticSearchIndexingProviderAsync(
             var removed = indexResult.ElasticsearchServerError is null
                 && (indexResult.IsSuccess() || indexResult.Result == Elastic.Clients.Elasticsearch.Result.NotFound);
             return removed ? Result.Ok() : Result.Fail(new Error(indexResult.DebugInformation));
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
+    }
 
     public async Task<Result<int>> RemoveDocumentsAsync(string index, IEnumerable<string> ids,
         CancellationToken cancellationToken = default)
@@ -295,11 +312,17 @@ internal sealed partial class ElasticSearchIndexingProviderAsync(
             return exists;
         }
 
+        var doc = new Dictionary<string, object> { ["fields"] = StoredFields.WithDatesAsText(fields) };
         return await clientFactory.TryWithClientAsync(index, async client =>
         {
+            if (DocumentIds.IsDotSegment(id))
+            {
+                return await UpdateInBulkAsync(client, index, id, doc, cancellationToken).ConfigureAwait(false);
+            }
+
             var request = new UpdateRequest<SearchDocument, Dictionary<string, object>>(Name(index), id)
             {
-                Doc = new Dictionary<string, object> { ["fields"] = StoredFields.WithDatesAsText(fields) },
+                Doc = doc,
                 RetryOnConflict = 3,
                 Refresh = WaitFor(index),
             };
@@ -315,6 +338,36 @@ internal sealed partial class ElasticSearchIndexingProviderAsync(
                 ? Result.Ok(false)
                 : Result.Fail<bool>(RequestFailed(ElasticSearchFailures.Describe($"update of document {id}", response), response.ApiCallDetails?.OriginalException));
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The update of a <c>.</c> or <c>..</c> id, as one bulk update operation: <c>POST index/_update/..</c> would be
+    /// resolved to <c>POST index/</c>, so the id goes in the body. The answers are those of the <c>_update</c>.
+    /// </summary>
+    private async Task<Result<bool>> UpdateInBulkAsync(ElasticsearchClient client, string index, string id,
+        Dictionary<string, object> doc, CancellationToken cancellationToken)
+    {
+        var request = new BulkRequest(Name(index))
+        {
+            Operations = new BulkOperationsCollection([new BulkUpdateOperation<SearchDocument, Dictionary<string, object>>(id) { Doc = doc, RetryOnConflict = 3 }]),
+            Refresh = WaitFor(index),
+        };
+        var response = await client.BulkAsync(request, cancellationToken).ConfigureAwait(false);
+        // A request rejected as a whole, such as a 403, has no items.
+        if (response.Items is not { Count: 1 })
+        {
+            return Result.Fail<bool>(RequestFailed(ElasticSearchFailures.Describe($"update of document {id}", response), response.ApiCallDetails?.OriginalException));
+        }
+
+        var item = response.Items.First();
+        if (item.Error is null && item.Status is >= 200 and < 300)
+        {
+            return Result.Ok(true);
+        }
+
+        return item.Status == 404 && item.Error?.Type is "document_missing_exception" or "index_not_found_exception"
+            ? Result.Ok(false)
+            : Result.Fail<bool>($"Elasticsearch update of document {id} failed with HTTP {item.Status}: {item.Error?.Reason}");
     }
 
     private bool WaitsUntilSearchable(string index) =>

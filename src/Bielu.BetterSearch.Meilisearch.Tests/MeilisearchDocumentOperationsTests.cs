@@ -10,4 +10,6 @@ public sealed class MeilisearchDocumentOperationsTests(
     IIndexingProviderAsync indexingProvider) : DocumentOperationsTestBase(searchService, indexingService, indexingProvider)
 {
     protected override bool StoresFields => true;
+
+    protected override bool StoresId(string id) => id is not ("." or "..");
 }

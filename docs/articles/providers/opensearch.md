@@ -383,6 +383,15 @@ write them again after the swap. After a rebuild the index name is an alias: sea
   A request cancelled through the `CancellationToken`, before or during the request, throws
   `OperationCanceledException`.
 
+## Ids of `.` and `..`
+
+The client puts a document id into the request path, and a `.` or `..` path segment is resolved away before the
+request is sent: `DELETE index/_doc/..` would go out as `DELETE index/` and delete the whole index. So for those
+two ids the provider sends the id in a request body instead, with the same answers as the usual request:
+`IndexDocumentAsync` indexes through a bulk request, `RemoveDocumentAsync` removes through a bulk delete,
+`GetDocumentAsync` reads through `_mget`, and `UpdateDocumentAsync` sends a bulk update. Every other id goes in
+the path as before; the client escapes it, so an id such as `_search` or `_update` still addresses only its document.
+
 ## Getting, counting and updating documents
 
 - **`GetDocumentAsync(index, id)`** reads the document with `GET index/_doc/id` and returns its fields as hits

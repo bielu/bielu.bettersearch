@@ -136,6 +136,11 @@ internal sealed class OpenSearchSearchProviderAsync(
 
         return await clientFactoryAsync.TryWithClientAsync<SearchDocument?>(index, async client =>
         {
+            if (DocumentIds.IsDotSegment(id))
+            {
+                return await MultiGetAsync(client, index, id, cancellationToken).ConfigureAwait(false);
+            }
+
             var response = await client.GetAsync<SearchDocument>(new GetRequest(settingsManager.GetIndexName(index), id), cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             // A 404 is an answer only when OpenSearch gave it: index_not_found_exception, or a get response that
@@ -157,6 +162,36 @@ internal sealed class OpenSearchSearchProviderAsync(
                 ? StoredFields.ToDocument(response.Id, response.Source?.Type, index, response.Source?.Fields)
                 : null);
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The get of a <c>.</c> or <c>..</c> id, with <c>_mget</c>: <c>GET index/_doc/..</c> would be resolved to
+    /// <c>GET index/</c>, so the id goes in the body. A document is returned only when its id is the one asked for.
+    /// </summary>
+    private async Task<Result<SearchDocument?>> MultiGetAsync(IOpenSearchClient client, string index, string id,
+        CancellationToken cancellationToken)
+    {
+        var name = settingsManager.GetIndexName(index);
+        // The client names an index on each operation, inferred from the document type unless it is given one.
+        var response = await client.MultiGetAsync(m => m.Index(name).GetMany<SearchDocument>([id], (operation, _) => operation.Index(name)), cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var hits = response.IsValid && response.ServerError is null ? response.GetMany<SearchDocument>([id]).ToList() : [];
+        if (hits.Count != 1)
+        {
+            return Result.Fail<SearchDocument?>(OpenSearchFailures.Describe($"get of document {id}", response));
+        }
+
+        var hit = hits[0];
+        if (hit.Error is not null)
+        {
+            return hit.Error.Type == "index_not_found_exception"
+                ? Result.Ok<SearchDocument?>(null)
+                : Result.Fail<SearchDocument?>($"OpenSearch get of document {id} failed: {hit.Error.Reason}");
+        }
+
+        return Result.Ok<SearchDocument?>(hit.Found && hit.Id == id
+            ? StoredFields.ToDocument(hit.Id, hit.Source?.Type, index, hit.Source?.Fields)
+            : null);
     }
 
     /// <summary>
