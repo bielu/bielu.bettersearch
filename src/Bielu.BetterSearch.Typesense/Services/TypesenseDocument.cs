@@ -147,7 +147,7 @@ internal static partial class TypesenseDocument
     public static async Task<Result<JsonObject?>> GetAsync(TypesenseHttpClientWrapper client, string index, string id, CancellationToken cancellationToken)
     {
         var collection = $"collections/{TypesenseHttpClientWrapper.Escape(index)}/documents";
-        var path = id is "." or ".." or "export" or "search"
+        var path = DocumentIds.IsDotSegment(id) || id is "export" or "search"
             ? $"{collection}/export?filter_by={Uri.EscapeDataString($"id:[`{id}`]")}"
             : $"{collection}/{TypesenseHttpClientWrapper.Escape(id)}";
         var response = await client.SendAsync(HttpMethod.Get, path, null, cancellationToken).ConfigureAwait(false);
