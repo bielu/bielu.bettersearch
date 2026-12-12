@@ -46,6 +46,7 @@ The solution is `src/Bielu.BetterSearch.slnx`. Everything, tests included, lives
 ## Engineering principles
 
 - **SOLID**: small focused interfaces, dependencies consumed through DI, engines added as new providers rather than edits to Core.
+- **Decorators for opt-in behavior**: behavior that wraps every call of a service (the search result cache is the model, and any future hook) is a decorator of the service interface, registered with Scrutor in `AddBetterSearch` (see `AnyKeyDecoration` in `BetterSearchServiceCollectionExtensions`), not an extra constructor dependency of `SearchServiceAsync`, `IndexingServiceAsync` or `IndexLifecycleServiceAsync`. Built-in telemetry (`BetterSearchTelemetry.RunAsync`) stays inside the services.
 - **DRY**: put provider-agnostic behavior tests in `BaseTests` so every provider inherits them.
 - **KISS**: prefer the simplest solution that fits; no speculative generality.
 - **Proper abstraction**: mark implementation details `internal`; a published NuGet version is immutable.
@@ -84,7 +85,7 @@ About a third of review findings are logic bugs that build, pass the tests and r
 - **Query semantics follow Lucene/Elasticsearch.** The feature matrix sets Lucene bool semantics as the reference, so write out the expected matches for each new or changed query path and compare. Cover `SHOULD` beside `MUST`, a nested bool with only `MUSTNOT` clauses, a double negation, and a nested bool whose occurrence is set through `Add`. Put the case in a shared `BaseTests` test, with data where the right and the wrong semantics return different documents.
 - **Multi-valued and analyzed fields.** A field holds a list, and a text field is split into tokens. A range written as `x >= min AND x <= max` can match one value on each bound, with no single value inside the range. A fuzzy query on `3.5` can match `35`. A term query for a value the analyzer splits matches nothing. Check what the engine actually stores for the value: its type, case, tokens and format.
 - **Success with zero hits is a bug when the query can never match.** Translating to a field or prefix that can't hold the value (a date on `fields.`, a string term on a numeric field, a user field treated as metadata because it starts with `_`) returns `Ok` with nothing in it. Fail with a clear message, or make it match.
-- **Types survive the round trip.** Index a `long` above 2^53, a `3.0` double, a `DateTime` with every `Kind`, a `bool`, a very small and a very large `double`, and read them back and query them. A `cond ? long : double` ternary converts to `double` silently. Invariant culture is necessary but not enough: `DateTime` and `bool` must also match the engine's own format.
+- **Types survive the round trip.** Index a `long` above 2^53, a `3.0` double, a `DateTime` with every `Kind`, a `bool`, a very small and a very large `double`, and read them back and query them. A `cond ? long : double` ternary converts to `double` silently. Invariant culture is necessary but not enough: `DateTime` and `bool` must also match the engine's own format. Pass `NaN`, `+Infinity` and `-Infinity` to every numeric input too (boost, distance, range bound, field value): `NaN <= 0` and `Infinity <= 0` are both false, so check `double.IsFinite` beside the range check. When a `double` is narrowed to `float`, decide what an overflow to infinity and an underflow to 0 mean for that input: a boost (Elasticsearch and OpenSearch hold it as a 32-bit float) must stay finite and non-zero, as `src/Shared/Boosts.cs` checks, while a range bound may be 0 and one that overflows becomes an open edge or a range that matches nothing, as `RangeFilter.Floats` in the Typesense provider handles it.
 - **Two callers at once.** For each check-then-act (exists → create, get → create, read settings → write settings), ask what happens when another caller, process or dashboard acts in between. Does the loser get a failed or a `false` result for something that worked? Can it recreate an index that someone just deleted? A shared object filled in field by field can be read half-filled by another thread.
 - **Callbacks re-enter.** An observer can throw, unsubscribe, or dispose the service from inside `OnNext` or `OnCompleted`. Iterate over a snapshot, never send `OnNext` after `OnCompleted`, and don't let a throwing observer turn a committed write into a failure or skip the observers after it.
 - **Partial failure.** Item 3 of 5 fails, or the engine answers 200 with `timed_out`, shard failures, or a partial delete. Say exactly what the caller gets back and what is already stored, and make the docs say the same.
@@ -98,7 +99,7 @@ When you find a scenario that breaks, write the failing test first and then fix 
 
 ### Change every provider, and both sides of the round trip
 
-- When you fix a behavior in one provider, search the other three for the same code and fix it there too, or say in the PR why not. Elasticsearch and OpenSearch are near-copies, and a fix applied to only one of them is the most common miss.
+- When you fix a behavior in one provider, search the other providers (Elasticsearch, OpenSearch, Meilisearch, Typesense, PostgreSQL, Lifti) for the same code and fix it there too, or say in the PR why not. Elasticsearch and OpenSearch are near-copies, and a fix applied to only one of them is the most common miss.
 - Check the **index-time and query-time** paths together. A value formatted one way when indexed and another way when queried (culture, case, date format, tokenization) matches nothing. The same goes for the read path: every result mapper has to handle the same inputs.
 - Put a rule that all providers share in one shared helper, and its test in `BaseTests`. Don't paste the same expression into each translator. Copies drift apart and get fixed one at a time.
 - Format values with `CultureInfo.InvariantCulture`. Never call bare `ToString()` on a query value or a field value.
@@ -115,6 +116,7 @@ When you find a scenario that breaks, write the failing test first and then fix 
 
 - Never change options objects you get from `IOptions`/`IOptionsMonitor`. Merge into a copy.
 - Reuse clients. Cache one client per distinct connection and credential key, not one per call and not one per `Indexes` entry. Keep credentials out of cache-key `ToString()`.
+- Cache clients through `ClientCache` (`src/Shared/ClientCache.cs`), as the Elasticsearch and OpenSearch factories do. A factory that keeps its own `Lazy` must not use the default mode, which caches the exception: use `LazyThreadSafetyMode.PublicationOnly`, or remove the entry when `.Value` throws, as `TypesenseClientFactory` does. Build a key from a list so element boundaries survive (`ClientKey.From` length-prefixes each node); never `string.Join` values with a character they can contain. Copy lists taken from options (`?.ToList()`).
 - Lookups by index name are case-insensitive, and they must stay that way even when a caller assigns a whole new `Indexes` dictionary.
 
 ### Public API
@@ -135,17 +137,20 @@ When you find a scenario that breaks, write the failing test first and then fix 
 
 ### Docs, changesets and PR descriptions must match the code
 
-Reviews catch more overstated claims than anything else. Read every sentence you write in the feature matrix, a provider page, a changeset or a PR description against the code:
+Reviews catch more overstated claims than anything else. Read every sentence you write in the feature matrix, a provider page, a changeset, a PR description or an XML doc comment on a public type (Abstractions, FluentApi, provider options) against the code:
 
 - Only write "every provider", "always" or "never" when a shared test proves it. Name the API that gives the guarantee (`IndexingServiceAsync` checks things that a direct provider call skips).
 - A provider difference that a test asserts must be in the feature matrix and on the provider page.
-- When a fix changes behavior that a doc already describes, find and update that sentence. Search `docs/` for the method name.
+- When a fix changes behavior that a doc already describes, find and update that sentence. Search `docs/` and the XML doc comments of public members for the method name.
+- A summary on a provider-agnostic contract is a promise for all six providers. Before writing it, check Lifti (it stores no fields, ignores `SortOrder` and fails `GetDocumentAsync`), Meilisearch and a direct provider call, and name each provider that differs, as `ISearchHit.Document` and `SortOrderField` do.
+- When you rename, merge or remove a heading in `docs/` or `README.md`, search for links to its anchor and update them. Check every new `file.md#anchor` link against its target. A dead link you find outside your change goes in a follow-up issue.
 - The PR description must list every behavior change, above all the riskiest one, and say which test suites ran.
 
 ### Housekeeping
 
 - Save Markdown, the changeset and `.csproj` files **without a UTF-8 BOM**. Only `*.cs`/`*.vb` use a BOM. Don't commit changes that only touch encoding or whitespace.
 - Merge `main` (or, for a stacked PR, its base branch) into your branch before review, and check other open PRs that touch the same docs or methods. Two PRs can merge without a textual conflict and still contradict each other.
+- After a merge that had conflicts, diff against the base for `docs/`, `README.md` and `.changeset/`, and check that every removed line was meant to go. When content you expect is missing, find the commit that removed it (`git log -S`) before treating it as never written.
 - Keep the PR to its issue. Open a follow-up issue for a valid finding that's out of scope, and link it from the thread.
 
 ### Stacked pull requests
