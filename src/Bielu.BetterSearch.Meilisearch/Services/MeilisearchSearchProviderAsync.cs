@@ -176,7 +176,10 @@ internal sealed class MeilisearchSearchProviderAsync(
         }
     }
 
-    /// <summary>Gets the stored document. <c>null</c> when Meilisearch answers that the document or the index is not there.</summary>
+    /// <summary>
+    /// Gets the stored document. <c>null</c> when Meilisearch answers that the document or the index is not there, or
+    /// when <paramref name="id"/> holds a character Meilisearch does not allow in an id, so no document can have it.
+    /// </summary>
     public async Task<Result<SearchDocument?>> GetDocumentAsync(string index, string id, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -189,8 +192,8 @@ internal sealed class MeilisearchSearchProviderAsync(
         try
         {
             var client = await clientFactory.GetOrCreateClientAsync(index).ConfigureAwait(false);
-            var stored = await client.Index(Name(index)).GetDocumentAsync<MeilisearchDocument>(id, ["id", "type", MeilisearchFieldNames.Fields], cancellationToken).ConfigureAwait(false);
-            return Result.Ok<SearchDocument?>(StoredFields.ToDocument(stored.Id, stored.Type, index, stored.Fields));
+            var stored = await MeilisearchDocumentIds.GetAsync(client.Index(Name(index)), id, ["id", "type", MeilisearchFieldNames.Fields], cancellationToken).ConfigureAwait(false);
+            return Result.Ok<SearchDocument?>(stored is null ? null : StoredFields.ToDocument(stored.Id, stored.Type, index, stored.Fields));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

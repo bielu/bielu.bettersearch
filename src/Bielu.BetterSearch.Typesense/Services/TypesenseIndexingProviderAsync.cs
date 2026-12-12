@@ -196,7 +196,7 @@ internal sealed partial class TypesenseIndexingProviderAsync(
             var client = await clientFactory.GetOrCreateClientAsync(index).ConfigureAwait(false);
             var collection = TypesenseHttpClientWrapper.Escape(Name(index));
             // A '.' or '..' path segment would be resolved away, so such an id is deleted by filter instead.
-            var path = id is "." or ".."
+            var path = DocumentIds.IsDotSegment(id)
                 ? $"collections/{collection}/documents?filter_by={Uri.EscapeDataString($"id:[`{id}`]")}"
                 : $"collections/{collection}/documents/{TypesenseHttpClientWrapper.Escape(id)}";
             var response = await client.SendAsync(HttpMethod.Delete, path, null, cancellationToken).ConfigureAwait(false);

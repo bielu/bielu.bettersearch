@@ -130,7 +130,9 @@ internal sealed class MeilisearchIndexingProviderAsync(
 
     public async Task<Result> RemoveDocumentAsync(string id, string index, CancellationToken cancellationToken = default)
     {
-        var task = await RunTaskAsync(index, client => client.Index(Name(index)).DeleteOneDocumentAsync(id, cancellationToken), cancellationToken).ConfigureAwait(false);
+        // The id goes in the body of a batch deletion, never in a path, where '..' would address the whole index.
+        // An id no document can have then removes nothing, as a missing document does.
+        var task = await RunTaskAsync(index, client => client.Index(Name(index)).DeleteDocumentsAsync([id], cancellationToken), cancellationToken).ConfigureAwait(false);
         return task.ToResult();
     }
 
@@ -200,11 +202,11 @@ internal sealed class MeilisearchIndexingProviderAsync(
             return changes.ToResult<bool>();
         }
 
-        MeilisearchDocument current;
+        MeilisearchDocument? current;
         try
         {
             var client = await clientFactory.GetOrCreateClientAsync(index).ConfigureAwait(false);
-            current = await client.Index(Name(index)).GetDocumentAsync<MeilisearchDocument>(id, cancellationToken: cancellationToken).ConfigureAwait(false);
+            current = await MeilisearchDocumentIds.GetAsync(client.Index(Name(index)), id, null, cancellationToken).ConfigureAwait(false);
         }
         catch (MeilisearchApiError e) when (e.Code is IndexNotFound or DocumentNotFound)
         {
@@ -213,6 +215,11 @@ internal sealed class MeilisearchIndexingProviderAsync(
         catch (Exception e) when (e is not OperationCanceledException)
         {
             return Result.Fail<bool>(new Error(e.Message).CausedBy(e));
+        }
+
+        if (current is null)
+        {
+            return Result.Ok(false);
         }
 
         current.Replace(changes.Value, fields.Keys, options.GeoField);

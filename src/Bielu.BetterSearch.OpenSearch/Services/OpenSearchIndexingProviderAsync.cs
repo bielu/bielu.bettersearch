@@ -20,12 +20,20 @@ internal sealed partial class OpenSearchIndexingProviderAsync(
     // so a response that carries a server error is a failure too.
     private static bool IsSuccess(IResponse response) => response.IsValid && response.ServerError is null;
 
-    public Task<Result> IndexDocumentAsync(SearchDocument document, CancellationToken cancellationToken = default) =>
-        clientFactory.TryWithClientAsync(document.Index, async client =>
+    public async Task<Result> IndexDocumentAsync(SearchDocument document, CancellationToken cancellationToken = default)
+    {
+        // PUT index/_doc/.. would be resolved to PUT index/, so such an id goes in the body of a bulk request.
+        if (DocumentIds.IsDotSegment(document.Id))
+        {
+            return (await IndexMultipleDocumentsAsync([document], cancellationToken).ConfigureAwait(false)).ToResult();
+        }
+
+        return await clientFactory.TryWithClientAsync(document.Index, async client =>
         {
             var response = await client.IndexAsync(StoredFields.WithDatesAsText(document), i => i.Index(Name(document.Index)).Id(document.Id).Refresh(WaitFor(document.Index)), cancellationToken).ConfigureAwait(false);
             return IsSuccess(response) ? Result.Ok() : Result.Fail(new Error(response.DebugInformation));
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
+    }
 
     public async Task<Result<int>> IndexMultipleDocumentsAsync(IEnumerable<SearchDocument> documents,
         CancellationToken cancellationToken = default)
@@ -57,8 +65,16 @@ internal sealed partial class OpenSearchIndexingProviderAsync(
         return merged.IsSuccess ? Result.Ok(merged.Value.Sum()) : Result.Fail<int>(merged.Errors);
     }
 
-    public Task<Result> RemoveDocumentAsync(string id, string index, CancellationToken cancellationToken = default) =>
-        clientFactory.TryWithClientAsync(index, async client =>
+    public async Task<Result> RemoveDocumentAsync(string id, string index, CancellationToken cancellationToken = default)
+    {
+        // DELETE index/_doc/.. would be resolved to DELETE index/, which deletes the index, so such an id goes in the
+        // body of a bulk delete. A missing document removes nothing and succeeds there too.
+        if (DocumentIds.IsDotSegment(id))
+        {
+            return (await RemoveDocumentsAsync(index, [id], cancellationToken).ConfigureAwait(false)).ToResult();
+        }
+
+        return await clientFactory.TryWithClientAsync(index, async client =>
         {
             var response = await client.DeleteAsync(new DeleteRequest(Name(index), id) { Refresh = WaitFor(index) }, cancellationToken).ConfigureAwait(false);
             // Deletes are idempotent: a document that is not there is already gone. A missing index is still a failure,
@@ -66,7 +82,8 @@ internal sealed partial class OpenSearchIndexingProviderAsync(
             var removed = IsSuccess(response)
                 || (response.ServerError is null && response.Result == global::OpenSearch.Client.Result.NotFound);
             return removed ? Result.Ok() : Result.Fail(new Error(response.DebugInformation));
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
+    }
 
     public async Task<Result<int>> RemoveDocumentsAsync(string index, IEnumerable<string> ids,
         CancellationToken cancellationToken = default)
@@ -248,11 +265,17 @@ internal sealed partial class OpenSearchIndexingProviderAsync(
             return exists;
         }
 
+        var doc = new Dictionary<string, object> { ["fields"] = StoredFields.WithDatesAsText(fields) };
         return await clientFactory.TryWithClientAsync(index, async client =>
         {
+            if (DocumentIds.IsDotSegment(id))
+            {
+                return await UpdateInBulkAsync(client, index, id, doc, cancellationToken).ConfigureAwait(false);
+            }
+
             var request = new UpdateRequest<SearchDocument, Dictionary<string, object>>(Name(index), id)
             {
-                Doc = new Dictionary<string, object> { ["fields"] = StoredFields.WithDatesAsText(fields) },
+                Doc = doc,
                 RetryOnConflict = 3,
                 Refresh = WaitFor(index),
             };
@@ -268,6 +291,33 @@ internal sealed partial class OpenSearchIndexingProviderAsync(
                 ? Result.Ok(false)
                 : Result.Fail<bool>(RequestFailed(OpenSearchFailures.Describe($"update of document {id}", response), response.OriginalException));
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The update of a <c>.</c> or <c>..</c> id, as one bulk update operation: <c>POST index/_update/..</c> would be
+    /// resolved to <c>POST index/</c>, so the id goes in the body. The answers are those of the <c>_update</c>.
+    /// </summary>
+    private async Task<Result<bool>> UpdateInBulkAsync(IOpenSearchClient client, string index, string id,
+        Dictionary<string, object> doc, CancellationToken cancellationToken)
+    {
+        var response = await client.BulkAsync(b => b.Index(Name(index))
+            .Update<SearchDocument, Dictionary<string, object>>(u => u.Id(id).Doc(doc).RetriesOnConflict(3))
+            .Refresh(WaitFor(index)), cancellationToken).ConfigureAwait(false);
+        // A request rejected as a whole, such as a 403, has no items.
+        if (response.Items is not { Count: 1 })
+        {
+            return Result.Fail<bool>(RequestFailed(OpenSearchFailures.Describe($"update of document {id}", response), response.OriginalException));
+        }
+
+        var item = response.Items[0];
+        if (item.Error is null && item.Status is >= 200 and < 300)
+        {
+            return Result.Ok(true);
+        }
+
+        return item.Status == 404 && item.Error?.Type is "document_missing_exception" or "index_not_found_exception"
+            ? Result.Ok(false)
+            : Result.Fail<bool>($"OpenSearch update of document {id} failed with HTTP {item.Status}: {item.Error?.Reason}");
     }
 
     private bool WaitsUntilSearchable(string index) =>

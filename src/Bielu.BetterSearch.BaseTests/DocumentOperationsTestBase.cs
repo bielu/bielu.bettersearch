@@ -377,4 +377,218 @@ public abstract class DocumentOperationsTestBase(
         result.IsFailed.ShouldBeTrue();
         result.Errors.Single().Message.ShouldBe("The update of document a has no fields; pass at least one field to change.");
     }
+
+    /// <summary>
+    /// Fails unless <paramref name="index"/> still exists and holds <paramref name="news"/> documents in the news
+    /// category and <paramref name="blog"/> in the blog one, so a write that reached the index or another document shows.
+    /// </summary>
+    private async Task ShouldBeUnchangedAsync(string index, long news, long blog)
+    {
+        await RefreshAsync(index);
+        var exists = await indexingProvider.IndexExistsAsync(index, Token);
+        exists.IsSuccess.ShouldBeTrue(string.Join("; ", exists.Errors.Select(error => error.Message)));
+        exists.Value.ShouldBeTrue();
+        foreach (var (category, expected) in new[] { ("news", news), ("blog", blog) })
+        {
+            var count = await searchService.CountAsync(CategoryQuery(index, category), Token);
+            count.IsSuccess.ShouldBeTrue(string.Join("; ", count.Errors.Select(error => error.Message)));
+            count.Value.ShouldBe(expected, $"documents in {category}");
+        }
+    }
+
+    /// <summary>
+    /// A <c>.</c> or <c>..</c> id put in a request path is resolved away, so the request would address the index or
+    /// the index list instead of one document. Removing it must remove nothing, as removing a missing document does.
+    /// </summary>
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task RemoveDocumentAsync_DotSegmentId_LeavesTheIndexAndItsDocuments(string id)
+    {
+        var index = $"remove-{Guid.NewGuid():N}";
+        try
+        {
+            await IndexAsync(index, Item(index, "a", "news", 3), Item(index, "b", "blog", 7));
+
+            var result = await indexingService.RemoveDocumentAsync(new DeleteDocumentRequest { Id = id, Index = index }, Token);
+
+            result.IsSuccess.ShouldBeTrue(string.Join("; ", result.Errors.Select(error => error.Message)));
+            await ShouldBeUnchangedAsync(index, 1, 1);
+        }
+        finally
+        {
+            await DeleteIndexAsync(index);
+        }
+    }
+
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task GetDocumentAsync_DotSegmentId_ReturnsNull(string id)
+    {
+        var index = $"get-{Guid.NewGuid():N}";
+        try
+        {
+            await IndexAsync(index, Item(index, "a", "news", 3), Item(index, "b", "blog", 7));
+
+            var result = await searchService.GetDocumentAsync(index, id, Token);
+
+            if (!StoresFields)
+            {
+                result.Errors.Single().Message.ShouldBe(UnsupportedGetMessage);
+                return;
+            }
+
+            result.IsSuccess.ShouldBeTrue(string.Join("; ", result.Errors.Select(error => error.Message)));
+            result.Value.ShouldBeNull();
+        }
+        finally
+        {
+            await DeleteIndexAsync(index);
+        }
+    }
+
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task UpdateDocumentAsync_DotSegmentId_ReturnsFalseAndChangesNothing(string id)
+    {
+        var index = $"update-{Guid.NewGuid():N}";
+        try
+        {
+            await IndexAsync(index, Item(index, "a", "news", 3), Item(index, "b", "blog", 7));
+
+            var result = await indexingService.UpdateDocumentAsync(index, id,
+                new Dictionary<string, IList<object>> { { "Category", ["blog"] } }, Token);
+
+            if (!StoresFields)
+            {
+                result.Errors.Single().Message.ShouldBe(UnsupportedUpdateMessage);
+                return;
+            }
+
+            result.IsSuccess.ShouldBeTrue(string.Join("; ", result.Errors.Select(error => error.Message)));
+            result.Value.ShouldBeFalse();
+            await ShouldBeUnchangedAsync(index, 1, 1);
+        }
+        finally
+        {
+            await DeleteIndexAsync(index);
+        }
+    }
+
+    /// <summary>
+    /// Whether the engine can store a document under <paramref name="id"/>. Meilisearch allows only
+    /// <c>a-z A-Z 0-9 - _</c> in an id, so it rejects <c>.</c> and <c>..</c>.
+    /// </summary>
+    protected virtual bool StoresId(string id) => true;
+
+    /// <summary>
+    /// Ids a client puts in a request path that would address something else: <c>.</c> and <c>..</c>, which are
+    /// resolved away, and ids naming an endpoint beside a document's, such as Meilisearch's <c>documents/fetch</c> and
+    /// <c>documents/delete-batch</c>, Typesense's <c>documents/export</c> and <c>documents/search</c>, and
+    /// Elasticsearch's <c>_search</c> and <c>_update</c>. Indexing one document, then getting, updating and removing it,
+    /// must reach that document and nothing else.
+    /// </summary>
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    [InlineData("fetch")]
+    [InlineData("delete")]
+    [InlineData("delete-batch")]
+    [InlineData("edit")]
+    [InlineData("export")]
+    [InlineData("search")]
+    [InlineData("_search")]
+    [InlineData("_update")]
+    [InlineData("_source")]
+    public async Task DocumentOperations_IdInRequestPath_AddressOnlyThatDocument(string id)
+    {
+        var index = $"path-{Guid.NewGuid():N}";
+        try
+        {
+            await IndexAsync(index, Item(index, "a", "news", 3));
+
+            var indexed = await indexingService.IndexDocumentAsync(Item(index, id, "news", 7), Token);
+
+            if (!StoresId(id))
+            {
+                indexed.IsFailed.ShouldBeTrue();
+                await ShouldBeUnchangedAsync(index, 1, 0);
+                return;
+            }
+
+            indexed.IsSuccess.ShouldBeTrue(string.Join("; ", indexed.Errors.Select(error => error.Message)));
+            await ShouldHoldAsync(index, ["a", id], []);
+            await UpdateAndRemoveOnlyAsync(index, id, ["a"]);
+        }
+        finally
+        {
+            await DeleteIndexAsync(index);
+        }
+    }
+
+    /// <summary>
+    /// Fails unless <paramref name="index"/> still exists and the news and blog categories hold exactly the documents
+    /// <paramref name="news"/> and <paramref name="blog"/>, so a write that reached another document shows by its id.
+    /// </summary>
+    private async Task ShouldHoldAsync(string index, string[] news, string[] blog)
+    {
+        await ShouldBeUnchangedAsync(index, news.Length, blog.Length);
+        (await searchService.SearchIdsAsync(CategoryQuery(index, "news"), Token)).ShouldBe(news, ignoreOrder: true);
+        (await searchService.SearchIdsAsync(CategoryQuery(index, "blog"), Token)).ShouldBe(blog, ignoreOrder: true);
+    }
+
+    /// <summary>
+    /// Gets <paramref name="id"/>, indexed in news with rank 7, moves it to blog and removes it, checking after each
+    /// step that it reached that document and that <paramref name="others"/>, all in news, stayed where they were.
+    /// </summary>
+    private async Task UpdateAndRemoveOnlyAsync(string index, string id, string[] others)
+    {
+        if (StoresFields)
+        {
+            var get = await searchService.GetDocumentAsync(index, id, Token);
+            get.IsSuccess.ShouldBeTrue(string.Join("; ", get.Errors.Select(error => error.Message)));
+            var document = get.Value.ShouldNotBeNull();
+            document.Id.ShouldBe(id);
+            document.Fields["Rank"].ShouldBe([7L]);
+
+            var update = await indexingService.UpdateDocumentAsync(index, id,
+                new Dictionary<string, IList<object>> { { "Category", ["blog"] } }, Token);
+            update.IsSuccess.ShouldBeTrue(string.Join("; ", update.Errors.Select(error => error.Message)));
+            update.Value.ShouldBeTrue();
+            await ShouldHoldAsync(index, others, [id]);
+        }
+
+        var remove = await indexingService.RemoveDocumentAsync(new DeleteDocumentRequest { Id = id, Index = index }, Token);
+
+        remove.IsSuccess.ShouldBeTrue(string.Join("; ", remove.Errors.Select(error => error.Message)));
+        await ShouldHoldAsync(index, others, []);
+    }
+
+    /// <summary>
+    /// Ids that differ only in case are different documents. Meilisearch filters ignore case, so a lookup by filter
+    /// must not stop at a document stored under another case of the same id.
+    /// </summary>
+    [Theory]
+    [InlineData("fetch")]
+    [InlineData("delete-batch")]
+    [InlineData("item")]
+    public async Task DocumentOperations_IdsDifferingOnlyInCase_AddressOnlyTheExactId(string id)
+    {
+        var index = $"case-{Guid.NewGuid():N}";
+        string[] others = [id.ToUpperInvariant(), char.ToUpperInvariant(id[0]) + id[1..]];
+        try
+        {
+            await IndexAsync(index, Item(index, others[0], "news", 3), Item(index, others[1], "news", 5));
+            await IndexAsync(index, Item(index, id, "news", 7));
+            await ShouldHoldAsync(index, [.. others, id], []);
+
+            await UpdateAndRemoveOnlyAsync(index, id, others);
+        }
+        finally
+        {
+            await DeleteIndexAsync(index);
+        }
+    }
 }

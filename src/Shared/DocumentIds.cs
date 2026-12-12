@@ -33,6 +33,14 @@ internal static class DocumentIds
         return Result.Ok<IReadOnlyList<string>>(distinct);
     }
 
+    /// <summary>
+    /// Whether <paramref name="id"/> is a <c>.</c> or <c>..</c> path segment. Both survive <c>Uri.EscapeDataString</c>,
+    /// and <c>new Uri(base, path)</c> resolves them away, so a client that puts such an id in a request path, such as
+    /// <c>DELETE index/_doc/..</c>, addresses the index or the index list instead of the document. A provider sends
+    /// these ids in a request body instead.
+    /// </summary>
+    public static bool IsDotSegment(string id) => id is "." or "..";
+
     /// <summary>How many failed ids the message names; the error's <c>ids</c> metadata holds all of them.</summary>
     private const int NamedIds = 20;
 
