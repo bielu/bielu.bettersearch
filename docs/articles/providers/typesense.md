@@ -194,9 +194,23 @@ like the index:
 ```csharp
 var lifecycle = services.GetRequiredService<IIndexLifecycleServiceAsync>();
 var rebuild = await lifecycle.StartRebuildAsync("people");      // creates app-people-rebuild-<time>-<random>
+if (rebuild.IsFailed)
+{
+    return;
+}
+
 var indexed = await lifecycle.IndexRebuildDocumentsAsync(rebuild.Value, documents); // searches still read the old collection
+if (indexed.IsFailed)
+{
+    await lifecycle.AbortRebuildAsync(rebuild.Value);           // deletes the new collection; searches still read the old one
+    return;
+}
+
 var deleted = await lifecycle.CompleteRebuildAsync(rebuild.Value); // points the alias at it and deletes the old collection
 ```
+
+Complete doesn't know whether every document reached the new collection, so check the result of each
+`IndexRebuildDocumentsAsync` call and abort, rather than complete, when one fails.
 
 - **Start** creates a new collection named after the index (with the prefix), `-rebuild-`, the UTC start time and
   a random suffix, with the provider's schema.
