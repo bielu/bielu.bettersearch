@@ -27,8 +27,12 @@ npx changeset add --empty
 
 The repository is in changesets **pre mode** with the `beta` tag (`.changeset/pre.json`), so merging
 the Version Packages PR publishes `1.0.0-beta.N`, not a stable version. While in pre mode, breaking
-changes do not need a `major` bump. Run `npx changeset pre exit` when
-[`ROADMAP.md`](../ROADMAP.md) says the packages are ready for a release candidate.
+changes do not need a `major` bump.
+
+A plain `npx changeset pre exit` is for releasing 1.0 itself only: the next Version Packages PR then
+clears `VersionSuffix` and publishes a stable version. A release candidate is `npx changeset pre exit`
+then `npx changeset pre enter rc` in the same pull request, so the Version Packages PR publishes
+`1.0.0-rc.N`. The full order is in [`ROADMAP.md`, Release steps](../ROADMAP.md#release-steps).
 
 ## How the NuGet version is applied
 
