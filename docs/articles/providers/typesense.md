@@ -16,6 +16,7 @@ for `truncate`; the AppHost and the integration tests run 29.0.
 > - **`LuceneQuery`** returns a failed `Result`: Typesense has no Lucene syntax, and the provider doesn't
 >   translate it yet.
 > - **`StringRangeSubQuery`** returns a failed `Result`: Typesense filters compare strings only for equality and prefixes.
+>   A range with neither bound fails with the message every provider gives it (`StringRangeSubQuery has neither MinValue nor MaxValue; set at least one bound.`).
 > - **`MustNot` on a range, a prefix or a `SpatialSearchSubQuery`** returns a failed `Result`. Typesense has no
 >   `NOT` for an expression, so the provider pushes each negation down to its comparisons, and only an equality
 >   (`TermQuery`, `TermsQuery`) has a negated form, `:!=`. A `MustNot` term works, double negations included.
