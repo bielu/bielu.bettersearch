@@ -3,18 +3,30 @@ using Bielu.BetterSearch.Abstractions.Query.SubQueries;
 using Bielu.BetterSearch.Abstractions.Services;
 using Bielu.BetterSearch.Tests;
 using Bielu.BetterSearch.Typesense.Services;
+using FluentResults;
+using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
 namespace Bielu.BetterSearch.Typesense.Tests;
 
-// Internal, as TypesenseFilter is; its own tests are in TypesenseFilterTranslationTests.
-internal sealed class TypesenseQueryTranslationTests(IEnumerable<ISubQueryTranslator<TypesenseFilter>> translators)
-    : SubQueryTranslationTestBase<TypesenseFilter>(translators)
+/// <summary>
+/// The shared translation tests. xUnit runs public classes only, and <see cref="TypesenseFilter"/> is internal, so
+/// the class runs them over <see cref="object"/>, with each registered translator behind an adapter. The filter's own
+/// tests are in TypesenseFilterTranslationTests.
+/// </summary>
+public sealed class TypesenseQueryTranslationTests(IServiceProvider services)
+    : SubQueryTranslationTestBase<object>(Adapt(services))
 {
     private static readonly DateTimeOffset OffsetDate = new(2026, 11, 8, 1, 0, 0, 120, TimeSpan.FromHours(1));
 
+    private static List<ISubQueryTranslator<object>> Adapt(IServiceProvider services)
+    {
+        var translators = services.GetRequiredService<IEnumerable<ISubQueryTranslator<TypesenseFilter>>>().ToList();
+        return translators.Select(translator => (ISubQueryTranslator<object>)new ObjectTranslator(translator, translators)).ToList();
+    }
+
     // Rendered as if every field the filter names exists.
-    protected override string Render(TypesenseFilter translated) => translated.Render(_ => true).Value.Expression ?? string.Empty;
+    protected override string Render(object translated) => ((TypesenseFilter)translated).Render(_ => true).Value.Expression ?? string.Empty;
 
     // Prefix filters only take string values, so a number or date fails instead of being formatted.
     public override async Task PrefixSubQuery_CommaDecimalCulture_SendsInvariantValue()
@@ -58,11 +70,23 @@ internal sealed class TypesenseQueryTranslationTests(IEnumerable<ISubQueryTransl
     public override async Task LuceneSubQueryShouldBeTranslatable()
         => await SubQueryTranslationShouldFailAsync(new LuceneSubQuery { LuceneQuery = "Name:jane" });
 
-
     private async Task ShouldRenderAsync(ISearchSubQuery subQuery, string expected)
     {
         var result = await TranslateAsync(subQuery);
         result.IsSuccess.ShouldBeTrue(string.Join("; ", result.Errors.Select(error => error.Message)));
         Render(result.Value).ShouldBe(expected);
+    }
+
+    /// <summary>A translator as an <see cref="ISubQueryTranslator{T}"/> of <see cref="object"/>, translating nested queries with every translator.</summary>
+    private sealed class ObjectTranslator(ISubQueryTranslator<TypesenseFilter> translator, IReadOnlyList<ISubQueryTranslator<TypesenseFilter>> all)
+        : ISubQueryTranslator<object>
+    {
+        public bool CanTranslate(ISearchSubQuery query) => translator.CanTranslate(query);
+
+        public async Task<Result<object>> TranslateAsync(ISearchSubQuery query, IEnumerable<ISubQueryTranslator<object>> subQueryTranslators)
+        {
+            var result = await translator.TranslateAsync(query, all);
+            return result.IsFailed ? result.ToResult<object>() : Result.Ok<object>(result.Value).WithSuccesses(result.Successes);
+        }
     }
 }
